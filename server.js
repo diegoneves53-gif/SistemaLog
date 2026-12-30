@@ -5,15 +5,43 @@ const path = require('path');
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = path.join(__dirname, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
-const HTML_FILE = path.join(__dirname, 'public', 'index.html');
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
+function findHtmlFile(rootDir) {
+  const candidates = [
+    path.join(rootDir, 'public', 'index.html'),
+    path.join(rootDir, 'index.html'),
+    path.join(rootDir, 'src', 'index.html'),
+    path.join(rootDir, 'dist', 'index.html'),
+    path.join(rootDir, 'sistema', 'PremixLog_v2.32.html')
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+
+  const queue = [rootDir];
+  const ignore = new Set(['node_modules', '.git', 'data']);
+  while (queue.length) {
+    const current = queue.shift();
+    let entries = [];
+    try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch (e) { continue; }
+    for (const entry of entries) {
+      if (ignore.has(entry.name)) continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        queue.push(full);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.html')) {
+        return full;
+      }
+    }
+  }
+  return null;
+}
+
 function readState() {
   try {
-    if (fs.existsSync(STATE_FILE)) {
-      return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    }
+    if (fs.existsSync(STATE_FILE)) return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
   } catch (e) {}
   return { quotes: [], loads: [], carriers: [], auditLog: [], updatedAt: new Date().toISOString() };
 }
@@ -46,7 +74,14 @@ const server = http.createServer((req, res) => {
   }
 
   if (urlPath === '/health') {
-    return sendJson(res, 200, { ok: true, service: 'premixlog-render', time: new Date().toISOString() });
+    const htmlFile = findHtmlFile(__dirname);
+    return sendJson(res, 200, {
+      ok: true,
+      service: 'premixlog-render',
+      htmlFound: Boolean(htmlFile),
+      htmlPath: htmlFile ? path.relative(__dirname, htmlFile) : null,
+      time: new Date().toISOString()
+    });
   }
 
   if (urlPath === '/api/state' && req.method === 'GET') {
@@ -58,8 +93,7 @@ const server = http.createServer((req, res) => {
     req.on('data', chunk => { body += chunk.toString('utf8'); if (body.length > 5e6) req.destroy(); });
     req.on('end', () => {
       try {
-        const parsed = JSON.parse(body || '{}');
-        writeState(parsed);
+        writeState(JSON.parse(body || '{}'));
         return sendJson(res, 200, { ok: true, updatedAt: new Date().toISOString() });
       } catch (e) {
         return sendJson(res, 400, { ok: false, error: 'JSON invalido' });
@@ -68,53 +102,18 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (urlPath === '/api/quote-reply' && req.method === 'POST') {
-    let body = '';
-    req.on('data', chunk => { body += chunk.toString('utf8'); if (body.length > 2e6) req.destroy(); });
-    req.on('end', () => {
-      try {
-        const reply = JSON.parse(body || '{}');
-        const st = readState();
-        st.quoteReplies = Array.isArray(st.quoteReplies) ? st.quoteReplies : [];
-        st.quoteReplies.unshift({ ...reply, receivedAt: new Date().toISOString() });
-        const q = (st.quotes || []).find(x => x.id === reply.quoteId);
-        if (q) {
-          q.proposals = Array.isArray(q.proposals) ? q.proposals : [];
-          q.proposals = q.proposals.filter(p => p.cpf !== reply.cpf);
-          q.proposals.push({
-            carrierId: reply.carrierId || ('cpf-' + (reply.cpf || '000')),
-            carrierName: reply.carrierName || 'Parceiro',
-            cpf: reply.cpf || '',
-            type: reply.type || 'Autônomo',
-            paymentMode: reply.paymentMode || 'Pamcard',
-            phone: reply.phone || '',
-            plate: (reply.plate || '').toUpperCase(),
-            driver: reply.driver || reply.carrierName || '',
-            price: Number(reply.price || 0),
-            respondedAt: reply.respondedAt || new Date().toLocaleString('pt-BR'),
-            notes: reply.notes || ''
-          });
-        }
-        writeState(st);
-        return sendJson(res, 200, { ok: true });
-      } catch (e) {
-        return sendJson(res, 400, { ok: false, error: 'Payload invalido' });
-      }
-    });
-    return;
-  }
-
-  // Serve SPA for /, /sistema, /cotacao
-  if (fs.existsSync(HTML_FILE)) {
-    const html = fs.readFileSync(HTML_FILE, 'utf8');
+  const htmlFile = findHtmlFile(__dirname);
+  if (htmlFile) {
+    const html = fs.readFileSync(htmlFile, 'utf8');
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);
   }
 
-  res.writeHead(404);
-  res.end('Not found');
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Not found: nenhum arquivo HTML encontrado no repositorio.');
 });
 
 server.listen(PORT, () => {
-  console.log('PremixLog Render server running on port ' + PORT);
+  const found = findHtmlFile(__dirname);
+  console.log('PremixLog Render server running on port ' + PORT, '| HTML:', found || 'NAO ENCONTRADO');
 });
