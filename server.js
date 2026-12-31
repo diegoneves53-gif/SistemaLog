@@ -10,8 +10,8 @@ if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 function findHtmlFile(rootDir) {
   const candidates = [
-    path.join(rootDir, 'public', 'index.html'),
     path.join(rootDir, 'index.html'),
+    path.join(rootDir, 'public', 'index.html'),
     path.join(rootDir, 'src', 'index.html'),
     path.join(rootDir, 'dist', 'index.html'),
     path.join(rootDir, 'sistema', 'PremixLog_v2.32.html')
@@ -29,11 +29,8 @@ function findHtmlFile(rootDir) {
     for (const entry of entries) {
       if (ignore.has(entry.name)) continue;
       const full = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        queue.push(full);
-      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.html')) {
-        return full;
-      }
+      if (entry.isDirectory()) queue.push(full);
+      else if (entry.isFile() && entry.name.toLowerCase().endsWith('.html')) return full;
     }
   }
   return null;
@@ -41,14 +38,47 @@ function findHtmlFile(rootDir) {
 
 function readState() {
   try {
-    if (fs.existsSync(STATE_FILE)) return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    if (fs.existsSync(STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+      return {
+        quotes: Array.isArray(parsed.quotes) ? parsed.quotes : [],
+        loads: Array.isArray(parsed.loads) ? parsed.loads : [],
+        carriers: Array.isArray(parsed.carriers) ? parsed.carriers : [],
+        quoteReplies: Array.isArray(parsed.quoteReplies) ? parsed.quoteReplies : [],
+        auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : [],
+        updatedAt: parsed.updatedAt || new Date().toISOString()
+      };
+    }
   } catch (e) {}
-  return { quotes: [], loads: [], carriers: [], auditLog: [], updatedAt: new Date().toISOString() };
+  return { quotes: [], loads: [], carriers: [], quoteReplies: [], auditLog: [], updatedAt: new Date().toISOString() };
 }
 
 function writeState(obj) {
   obj.updatedAt = new Date().toISOString();
   fs.writeFileSync(STATE_FILE, JSON.stringify(obj, null, 2), 'utf8');
+}
+
+function normalizeKey(item, fallbackPrefix) {
+  const plate = (item.plate || item.placa || '').toString().replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  const cpf = (item.cpf || item.doc || '').toString().replace(/\D/g, '');
+  if (item.id) return String(item.id);
+  if (plate && cpf) return `${plate}-${cpf}`;
+  if (plate) return `plate-${plate}`;
+  if (cpf) return `cpf-${cpf}`;
+  return `${fallbackPrefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function mergeArrayByKey(baseArr, incomingArr, prefix) {
+  const map = new Map();
+  for (const item of (Array.isArray(baseArr) ? baseArr : [])) {
+    map.set(normalizeKey(item, prefix), item);
+  }
+  for (const item of (Array.isArray(incomingArr) ? incomingArr : [])) {
+    const key = normalizeKey(item, prefix);
+    const prev = map.get(key) || {};
+    map.set(key, { ...prev, ...item, syncedAt: new Date().toISOString() });
+  }
+  return Array.from(map.values());
 }
 
 function sendJson(res, code, data) {
@@ -88,15 +118,84 @@ const server = http.createServer((req, res) => {
     return sendJson(res, 200, readState());
   }
 
+  if (urlPath === '/api/carriers' && req.method === 'GET') {
+    const st = readState();
+    return sendJson(res, 200, { ok: true, carriers: st.carriers, updatedAt: st.updatedAt });
+  }
+
   if (urlPath === '/api/state' && req.method === 'POST') {
     let body = '';
     req.on('data', chunk => { body += chunk.toString('utf8'); if (body.length > 5e6) req.destroy(); });
     req.on('end', () => {
       try {
-        writeState(JSON.parse(body || '{}'));
-        return sendJson(res, 200, { ok: true, updatedAt: new Date().toISOString() });
+        const incoming = JSON.parse(body || '{}');
+        const current = readState();
+        const mode = incoming.mode === 'replace' ? 'replace' : 'merge';
+
+        const nextState = mode === 'replace'
+          ? { ...current, ...incoming }
+          : {
+              quotes: mergeArrayByKey(current.quotes, incoming.quotes, 'q'),
+              loads: mergeArrayByKey(current.loads, incoming.loads, 'l'),
+              carriers: mergeArrayByKey(current.carriers, incoming.carriers, 'c'),
+              quoteReplies: mergeArrayByKey(current.quoteReplies, incoming.quoteReplies, 'r'),
+              auditLog: Array.isArray(incoming.auditLog) ? incoming.auditLog.concat(current.auditLog).slice(0, 500) : current.auditLog
+            };
+
+        writeState(nextState);
+        return sendJson(res, 200, { ok: true, mode, carriersCount: nextState.carriers.length, updatedAt: nextState.updatedAt });
       } catch (e) {
         return sendJson(res, 400, { ok: false, error: 'JSON invalido' });
+      }
+    });
+    return;
+  }
+
+  if (urlPath === '/api/quote-reply' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk.toString('utf8'); if (body.length > 2e6) req.destroy(); });
+    req.on('end', () => {
+      try {
+        const reply = JSON.parse(body || '{}');
+        const st = readState();
+        st.quoteReplies.unshift({ ...reply, receivedAt: new Date().toISOString() });
+
+        if (reply.plate || reply.cpf) {
+          st.carriers = mergeArrayByKey(st.carriers, [{
+            carrierId: reply.carrierId || ('cpf-' + (reply.cpf || '000')),
+            carrierName: reply.carrierName || reply.driver || 'Parceiro',
+            cpf: reply.cpf || '',
+            type: reply.type || 'Autônomo',
+            paymentMode: reply.paymentMode || 'Pamcard',
+            phone: reply.phone || '',
+            plate: (reply.plate || '').toUpperCase(),
+            driver: reply.driver || reply.carrierName || '',
+            unitId: reply.unitId || 'CD-16-CG'
+          }], 'c');
+        }
+
+        const q = st.quotes.find(x => x.id === reply.quoteId);
+        if (q) {
+          q.proposals = Array.isArray(q.proposals) ? q.proposals : [];
+          q.proposals = q.proposals.filter(p => p.cpf !== reply.cpf && p.carrierId !== reply.carrierId);
+          q.proposals.push({
+            carrierId: reply.carrierId || ('cpf-' + (reply.cpf || '000')),
+            carrierName: reply.carrierName || 'Parceiro',
+            cpf: reply.cpf || '',
+            type: reply.type || 'Autônomo',
+            paymentMode: reply.paymentMode || 'Pamcard',
+            phone: reply.phone || '',
+            plate: (reply.plate || '').toUpperCase(),
+            driver: reply.driver || reply.carrierName || '',
+            price: Number(reply.price || 0),
+            respondedAt: reply.respondedAt || new Date().toLocaleString('pt-BR'),
+            notes: reply.notes || ''
+          });
+        }
+        writeState(st);
+        return sendJson(res, 200, { ok: true });
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: 'Payload invalido' });
       }
     });
     return;
