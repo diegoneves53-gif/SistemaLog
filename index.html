@@ -5980,6 +5980,79 @@ if (!renderCpfQuotePortal() && !renderSupplierPortalFromHash()) {
     setInterval(() => syncRealtimeWithServer(false), 8000);
   }
 }
+</script> 
+  <script>
+(function () {
+  if (window.__premixBridgeInstalled) return;
+  window.__premixBridgeInstalled = true;
+
+  const API_BASE = window.location.origin;
+
+  function normalizePlate(val) {
+    return String(val || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  }
+
+  function normalizeCpf(val) {
+    return String(val || '').replace(/\D/g, '');
+  }
+
+  function normalizeCarrier(carrier) {
+    const c = carrier || {};
+    const plate = normalizePlate(c.plate || c.placa || c.vehiclePlate || '');
+    const cpf = normalizeCpf(c.cpf || c.doc || c.document || '');
+    const driver = String(c.driver || c.motorista || c.driverName || '').trim();
+    const carrierName = String(c.carrierName || c.transportadora || c.company || driver || 'Parceiro').trim();
+
+    return {
+      carrierId: String(c.carrierId || c.id || (cpf ? `cpf-${cpf}` : `plate-${plate || Date.now()}`)),
+      carrierName,
+      cpf,
+      type: String(c.type || (cpf ? 'Autônomo' : 'Transportadora')),
+      paymentMode: String(c.paymentMode || 'Pamcard'),
+      phone: String(c.phone || c.telefone || '').replace(/\D/g, ''),
+      plate,
+      driver,
+      unitId: String(c.unitId || c.unidade || 'CD-16-CG'),
+      syncedAt: new Date().toISOString()
+    };
+  }
+
+  async function postState(payload) {
+    const res = await fetch(`${API_BASE}/api/state`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return res.json();
+  }
+
+  async function pullState() {
+    const res = await fetch(`${API_BASE}/api/state`, { cache: 'no-store' });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    window.dispatchEvent(new CustomEvent('premix:remote-state', { detail: data }));
+    return data;
+  }
+
+  window.PremixBridge = {
+    pushCarrier(carrier) {
+      return postState({ mode: 'merge', carriers: [normalizeCarrier(carrier)] });
+    },
+    pushCarriers(list) {
+      const carriers = (Array.isArray(list) ? list : []).map(normalizeCarrier);
+      return postState({ mode: 'merge', carriers });
+    },
+    pushQuoteReply(reply) {
+      return postState({ mode: 'merge', quoteReplies: [reply] });
+    },
+    pullState
+  };
+})();
 </script>
 </body>
 </html>
