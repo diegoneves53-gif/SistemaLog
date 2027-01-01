@@ -40,7 +40,7 @@ function readState() {
   try {
     if (fs.existsSync(STATE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-      return {
+      const state = {
         quotes: Array.isArray(parsed.quotes) ? parsed.quotes : [],
         loads: Array.isArray(parsed.loads) ? parsed.loads : [],
         carriers: Array.isArray(parsed.carriers) ? parsed.carriers : [],
@@ -48,6 +48,8 @@ function readState() {
         auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : [],
         updatedAt: parsed.updatedAt || new Date().toISOString()
       };
+      reconcileRepliesIntoQuotes(state);
+      return state;
     }
   } catch (e) {}
   return { quotes: [], loads: [], carriers: [], quoteReplies: [], auditLog: [], updatedAt: new Date().toISOString() };
@@ -79,6 +81,66 @@ function mergeArrayByKey(baseArr, incomingArr, prefix) {
     map.set(key, { ...prev, ...item, syncedAt: new Date().toISOString() });
   }
   return Array.from(map.values());
+}
+
+function buildProposalFromReply(reply) {
+  const cpfDigits = (reply.cpf || '').toString().replace(/\D/g, '');
+  return {
+    carrierId: reply.carrierId || ('cpf-' + (cpfDigits || '000')),
+    carrierName: reply.carrierName || reply.driver || 'Parceiro',
+    cpf: reply.cpf || '',
+    type: reply.type || 'Autônomo',
+    paymentMode: reply.paymentMode || 'Pamcard',
+    phone: reply.phone || '',
+    plate: (reply.plate || '').toString().toUpperCase(),
+    driver: reply.driver || reply.carrierName || '',
+    price: Number(reply.price || 0),
+    respondedAt: reply.respondedAt || new Date().toLocaleString('pt-BR'),
+    notes: reply.notes || ''
+  };
+}
+
+function attachReplyToQuotes(state, reply) {
+  if (!reply || !reply.quoteId) return;
+  const quoteId = String(reply.quoteId).trim();
+  if (!quoteId) return;
+
+  const proposal = buildProposalFromReply(reply);
+  state.quotes = Array.isArray(state.quotes) ? state.quotes : [];
+
+  let quote = state.quotes.find(
+    q => String(q.id || q.quoteId || q.code || '').trim() === quoteId
+  );
+
+  if (!quote) {
+    quote = {
+      id: quoteId,
+      code: quoteId,
+      status: 'respondida',
+      createdFromReply: true,
+      proposals: []
+    };
+    state.quotes.push(quote);
+  }
+
+  quote.proposals = Array.isArray(quote.proposals) ? quote.proposals : [];
+  const proposalCpfDigits = (proposal.cpf || '').replace(/\D/g, '');
+
+  quote.proposals = quote.proposals.filter(p => {
+    const pCpfDigits = (p.cpf || '').toString().replace(/\D/g, '');
+    const sameCpf = proposalCpfDigits && pCpfDigits === proposalCpfDigits;
+    const sameCarrier = proposal.carrierId && p.carrierId === proposal.carrierId;
+    return !(sameCpf || sameCarrier);
+  });
+
+  quote.proposals.push(proposal);
+}
+
+function reconcileRepliesIntoQuotes(state) {
+  if (!Array.isArray(state.quoteReplies)) return;
+  for (const reply of state.quoteReplies) {
+    attachReplyToQuotes(state, reply);
+  }
 }
 
 function sendJson(res, code, data) {
@@ -115,8 +177,8 @@ const server = http.createServer((req, res) => {
   }
 
   if (urlPath === '/api/state' && req.method === 'GET') {
-  return sendJson(res, 200, readState());
-}
+    return sendJson(res, 200, readState());
+  }
 
   if (urlPath === '/api/carriers' && req.method === 'GET') {
     const st = readState();
@@ -133,7 +195,15 @@ const server = http.createServer((req, res) => {
         const mode = incoming.mode === 'replace' ? 'replace' : 'merge';
 
         const nextState = mode === 'replace'
-          ? { ...current, ...incoming }
+          ? {
+              ...current,
+              ...incoming,
+              quotes: Array.isArray(incoming.quotes) ? incoming.quotes : current.quotes,
+              loads: Array.isArray(incoming.loads) ? incoming.loads : current.loads,
+              carriers: Array.isArray(incoming.carriers) ? incoming.carriers : current.carriers,
+              quoteReplies: Array.isArray(incoming.quoteReplies) ? incoming.quoteReplies : current.quoteReplies,
+              auditLog: Array.isArray(incoming.auditLog) ? incoming.auditLog : current.auditLog
+            }
           : {
               quotes: mergeArrayByKey(current.quotes, incoming.quotes, 'q'),
               loads: mergeArrayByKey(current.loads, incoming.loads, 'l'),
@@ -142,8 +212,15 @@ const server = http.createServer((req, res) => {
               auditLog: Array.isArray(incoming.auditLog) ? incoming.auditLog.concat(current.auditLog).slice(0, 500) : current.auditLog
             };
 
+        reconcileRepliesIntoQuotes(nextState);
         writeState(nextState);
-        return sendJson(res, 200, { ok: true, mode, carriersCount: nextState.carriers.length, updatedAt: nextState.updatedAt });
+        return sendJson(res, 200, {
+          ok: true,
+          mode,
+          quotesCount: nextState.quotes.length,
+          carriersCount: nextState.carriers.length,
+          updatedAt: nextState.updatedAt
+        });
       } catch (e) {
         return sendJson(res, 400, { ok: false, error: 'JSON invalido' });
       }
@@ -158,42 +235,36 @@ const server = http.createServer((req, res) => {
       try {
         const reply = JSON.parse(body || '{}');
         const st = readState();
-        st.quoteReplies.unshift({ ...reply, receivedAt: new Date().toISOString() });
+        const nowIso = new Date().toISOString();
+        const replyCpfDigits = (reply.cpf || '').toString().replace(/\D/g, '');
+
+        st.quoteReplies = (st.quoteReplies || []).filter(item => {
+          const sameQuote = String(item.quoteId || '').trim() === String(reply.quoteId || '').trim();
+          const itemCpfDigits = (item.cpf || '').toString().replace(/\D/g, '');
+          const sameCpf = replyCpfDigits && itemCpfDigits === replyCpfDigits;
+          const sameCarrier = reply.carrierId && item.carrierId === reply.carrierId;
+          return !(sameQuote && (sameCpf || sameCarrier));
+        });
+
+        st.quoteReplies.unshift({ ...reply, receivedAt: nowIso });
 
         if (reply.plate || reply.cpf) {
           st.carriers = mergeArrayByKey(st.carriers, [{
-            carrierId: reply.carrierId || ('cpf-' + (reply.cpf || '000')),
+            carrierId: reply.carrierId || ('cpf-' + (replyCpfDigits || '000')),
             carrierName: reply.carrierName || reply.driver || 'Parceiro',
             cpf: reply.cpf || '',
             type: reply.type || 'Autônomo',
             paymentMode: reply.paymentMode || 'Pamcard',
             phone: reply.phone || '',
-            plate: (reply.plate || '').toUpperCase(),
+            plate: (reply.plate || '').toString().toUpperCase(),
             driver: reply.driver || reply.carrierName || '',
             unitId: reply.unitId || 'CD-16-CG'
           }], 'c');
         }
 
-        const q = st.quotes.find(x => x.id === reply.quoteId);
-        if (q) {
-          q.proposals = Array.isArray(q.proposals) ? q.proposals : [];
-          q.proposals = q.proposals.filter(p => p.cpf !== reply.cpf && p.carrierId !== reply.carrierId);
-          q.proposals.push({
-            carrierId: reply.carrierId || ('cpf-' + (reply.cpf || '000')),
-            carrierName: reply.carrierName || 'Parceiro',
-            cpf: reply.cpf || '',
-            type: reply.type || 'Autônomo',
-            paymentMode: reply.paymentMode || 'Pamcard',
-            phone: reply.phone || '',
-            plate: (reply.plate || '').toUpperCase(),
-            driver: reply.driver || reply.carrierName || '',
-            price: Number(reply.price || 0),
-            respondedAt: reply.respondedAt || new Date().toLocaleString('pt-BR'),
-            notes: reply.notes || ''
-          });
-        }
+        attachReplyToQuotes(st, reply);
         writeState(st);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(res, 200, { ok: true, quoteId: reply.quoteId || null });
       } catch (e) {
         return sendJson(res, 400, { ok: false, error: 'Payload invalido' });
       }
