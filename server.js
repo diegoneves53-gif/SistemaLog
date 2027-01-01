@@ -115,8 +115,8 @@ const server = http.createServer((req, res) => {
   }
 
   if (urlPath === '/api/state' && req.method === 'GET') {
-    return sendJson(res, 200, readState());
-  }
+  return sendJson(res, 200, readState());
+}
 
   if (urlPath === '/api/carriers' && req.method === 'GET') {
     const st = readState();
