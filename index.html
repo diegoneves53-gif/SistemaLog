@@ -2597,14 +2597,14 @@ function renderQuotes() {
             <tr><th>Seq.</th><th>Cliente</th><th>Produto (Nutrição Animal)</th><th>Lote</th><th>Qtd</th><th>Peso</th></tr>
           </thead>
           <tbody>
-            ${q.orders.map(o => `
+           ${(Array.isArray(q.orders) ? q.orders : []).map(o => `
               <tr>
-                <td>${o.seq}</td>
-                <td><strong>${o.client}</strong></td>
-                <td>${o.product}</td>
-                <td><span class="badge b-slate">${o.lot}</span></td>
-                <td>${o.qty} sc</td>
-                <td><strong>${fmtKg(o.weightKg)}</strong></td>
+                <td>${o.seq ?? '-'}</td>
+                <td><strong>${o.client ?? '-'}</strong></td>
+                <td>${o.product ?? '-'}</td>
+                <td><span class="badge b-slate">${o.lot ?? '-'}</span></td>
+                <td>${o.qty ?? 0} sc</td>
+                <td><strong>${typeof fmtKg === 'function' ? fmtKg(o.weightKg || 0) : (o.weightKg || 0)}</strong></td>
               </tr>
             `).join('')}
           </tbody>
