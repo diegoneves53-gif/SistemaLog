@@ -5912,6 +5912,14 @@ async function submitCpfQuoteReply(quoteId) {
         body: JSON.stringify({ quoteId, ...proposal })
       });
     } catch (e) {}
+
+    if (window.PremixBridge && typeof window.PremixBridge.pushQuoteReply === 'function') {
+      try {
+        await window.PremixBridge.pushQuoteReply({ quoteId, ...proposal });
+      } catch (e) {
+        console.warn('[PremixBridge] Falha ao enviar cotação:', e);
+      }
+    }
   }
 
   const box = document.getElementById('cpf-msg');
