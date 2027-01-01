@@ -3672,6 +3672,29 @@ function openNewCarrierModal() {
   `);
 }
 
+function sincronizarParceiroRemoto(carrier) {
+  if (!window.PremixBridge || typeof window.PremixBridge.pushCarrier !== 'function') {
+    return;
+  }
+  const firstFleet = Array.isArray(carrier.fleet) && carrier.fleet[0] ? carrier.fleet[0] : {};
+  window.PremixBridge.pushCarrier({
+    carrierId: carrier.id,
+    carrierName: carrier.name,
+    type: carrier.type,
+    paymentMode: carrier.paymentMode,
+    phone: carrier.phone,
+    plate: firstFleet.plate || '',
+    driver: firstFleet.driver || (carrier.type === 'Autônomo' ? carrier.name : ''),
+    unitId: state.session?.unitId || '16'
+  })
+    .then(() => {
+      window.dispatchEvent(new CustomEvent('premix:carrier-synced', { detail: carrier }));
+    })
+    .catch((err) => {
+      console.warn('[PremixBridge] Falha ao sincronizar parceiro:', err);
+    });
+}
+
 function saveNewCarrier() {
   const name = document.getElementById('nc-name').value.trim();
   const type = document.getElementById('nc-type').value;
@@ -3683,9 +3706,21 @@ function saveNewCarrier() {
   const plate = (document.getElementById('nc-plate')?.value || '').trim().toUpperCase();
   const driver = (document.getElementById('nc-driver')?.value || '').trim() || (type === 'Autônomo' ? name : '');
   const fleet = plate ? [{ plate, vehicle: 'Truck', driver: driver || name }] : [];
-  state.carriers.unshift({ id: 'c' + Date.now(), name, type, paymentMode: type==='Autônomo'?'Pamcard':'CT-e', phone, regions, vehicles: ['Toco','Truck','Bitruck','Carreta'], rating: 5.0, fleet });
+  const newCarrier = {
+    id: 'c' + Date.now(),
+    name,
+    type,
+    paymentMode: type === 'Autônomo' ? 'Pamcard' : 'CT-e',
+    phone,
+    regions,
+    vehicles: ['Toco', 'Truck', 'Bitruck', 'Carreta'],
+    rating: 5.0,
+    fleet
+  };
+  state.carriers.unshift(newCarrier);
   addAudit('Parceiros', `Novo parceiro cadastrado: ${name} (${type} — ${region}).`);
   saveState();
+  sincronizarParceiroRemoto(newCarrier);
   closeModal();
   renderCarriers();
   showToast(`${name} cadastrado com sucesso!`);
